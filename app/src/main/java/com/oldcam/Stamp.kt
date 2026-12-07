@@ -7,21 +7,34 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import java.util.Calendar
 import java.util.Locale
+import kotlin.math.abs
 
-/** Draws the burned-in camcorder date (time line + date line, bottom right). */
+/** What the burned-in stamp shows. [coords] is null when hidden or when there is no location fix. */
+data class StampOpts(val is24h: Boolean, val time: Boolean, val date: Boolean, val coords: String?)
+
+/** Draws the burned-in camcorder stamp (coordinates / time / date lines, bottom right). */
 object Stamp {
 
-    /** Text that changes when the stamp must be redrawn. */
-    fun key(is24h: Boolean): String {
+    /** "N47.0707 E15.4395" (about 10 m precision). */
+    fun coords(lat: Double, lon: Double): String =
+        String.format(Locale.US, "%s%.4f %s%.4f", if (lat >= 0) "N" else "S", abs(lat), if (lon >= 0) "E" else "W", abs(lon))
+
+    private fun lines(o: StampOpts): List<String> {
         val c = Calendar.getInstance()
-        return camTime(c, is24h) + "|" + camDate(c)
+        val l = ArrayList<String>(3)
+        o.coords?.let { l.add(it) }
+        if (o.time) l.add(camTime(c, o.is24h))
+        if (o.date) l.add(camDate(c))
+        return l
     }
 
-    fun render(w: Int, h: Int, is24h: Boolean): Bitmap {
+    /** Text that changes when the stamp must be redrawn. */
+    fun key(o: StampOpts): String = lines(o).joinToString("|")
+
+    fun render(w: Int, h: Int, o: StampOpts): Bitmap {
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         bmp.eraseColor(Color.TRANSPARENT)
-        val c = Calendar.getInstance()
-        drawCamcorder(Canvas(bmp), w, h, camTime(c, is24h), camDate(c))
+        drawCamcorder(Canvas(bmp), w, h, lines(o))
         return bmp
     }
 
@@ -43,7 +56,8 @@ object Stamp {
     private fun camDate(c: Calendar): String =
         String.format(Locale.US, "%s %d %d", MONTHS[c.get(Calendar.MONTH)], c.get(Calendar.DAY_OF_MONTH), c.get(Calendar.YEAR))
 
-    private fun drawCamcorder(canvas: Canvas, w: Int, h: Int, time: String, date: String) {
+    private fun drawCamcorder(canvas: Canvas, w: Int, h: Int, lines: List<String>) {
+        if (lines.isEmpty()) return
         val base = minOf(w, h).toFloat()
         val size = base * 0.062f
         val margin = base * 0.065f
@@ -60,11 +74,11 @@ object Stamp {
             color = Color.argb(220, 0, 0, 0)
         }
         val x = w - margin
-        val yDate = h - margin
-        val yTime = yDate - size * 1.25f
-        for ((txt, y) in listOf(time to yTime, date to yDate)) {
+        var y = h - margin
+        for (txt in lines.asReversed()) {
             canvas.drawText(txt, x, y, stroke)
             canvas.drawText(txt, x, y, fill)
+            y -= size * 1.25f
         }
     }
 }

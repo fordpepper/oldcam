@@ -19,19 +19,26 @@ Android 6.0 (2015) or newer, any phone with a camera.
 - Android 6–9 asks for storage permission once (needed there to save into DCIM)
 
 ## Use
-- The screen shows only the picture, the three lens buttons and the shutter
+- The screen shows only the picture, the three lens buttons, the shutter and a small settings button
 - **Lenses**: .6 / 1× / 3.5 (labels come from the phone's real lens data). Pinch = zoom,
   tap the active lens to reset the zoom
 - Shutter button or either volume key takes a photo
 - Photos go to `DCIM/OldCam`. There is deliberately no in-app gallery: look at them in the Photos app
-- The date/time is always burned in, camcorder style
+- **Settings** (slider button left of the shutter): choose which lines are burned into the picture:
+  time, date, coordinates (coordinates are off by default)
+- Where the photo was taken is always written into the JPEG's metadata (GPS EXIF) when location
+  access is allowed; the app uses the phone's GPS / network location, no Google services needed
 
 Look: VHS '92, 1600×1200 JPEG: soft luma, smeared colour, tape noise, head-switch band, date stamp.
 
 ## Short shutter
-The phone's auto exposure runs for 0.7 s after a lens opens to find the scene brightness, then the
-app switches to manual exposure and keeps the same brightness with its own meter (a 32×24 sample of
-the camera image every 3rd frame). The brightness is split as:
+The phone's auto exposure only provides the first frames. As soon as the app's own meter (a 32×24
+sample of the camera image every 2nd frame) has a reading, it switches to manual exposure. Each
+reading is paired with the exposure of the exact frame it measured (by sensor timestamp), so a
+correction is based on what the sensor really did, not on requests still in the pipeline. That's
+what stops it from pumping up and down. Once on target it holds still until the scene changes by
+about half a stop; if more than 4% of the picture is blown out it exposes for the highlights.
+The brightness is split as:
 1. the shortest shutter the sensor's top ISO allows, but not shorter than 1/4000 s
    (hand motion is already under a pixel there, shorter only adds noise),
 2. ISO for the rest,

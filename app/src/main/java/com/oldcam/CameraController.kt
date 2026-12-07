@@ -17,7 +17,6 @@ import android.hardware.camera2.params.SessionConfiguration
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.SystemClock
 import android.util.Log
 import android.util.Range
 import android.util.Size
@@ -27,7 +26,6 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
-import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -71,8 +69,10 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         private const val T_CAP_NS = 16_666_667L      // 1/60 s
         private const val MAX_DIGITAL_GAIN = 4.0      // extra brightening in the shader when the sensor is maxed out
         private const val FRAME_NS = 33_333_333L      // 30 fps
-        private const val TARGET_LUMA = 0.45          // ≈ what the phone's own auto exposure aims for (mid grey)
-        private const val AUTO_PHASE_MS = 700L        // let the phone's AE settle first, then take over
+        private const val TARGET_LUMA = 0.40          // mean brightness of the camera image (the VHS grade lifts it a bit)
+        private const val CLIP_OK = 0.04              // share of blown-out meter cells tolerated before exposing for highlights
+        private const val HOLD = 0.35                 // once settled, ignore errors below ~half a stop (ln units, no hunting)
+        private const val DONE = 0.10                 // close enough: settle
     }
 
     private val manager = ctx.getSystemService(CameraManager::class.java)
@@ -86,16 +86,22 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
     private var session: CameraCaptureSession? = null
     private var gen = 0
     private var currentIndex = 1
+    private var openingIndex = -1 // lens that is open or being opened; -1 = none
     private var currentRoute: Route? = null
+
+    private val chCache = HashMap<String, CameraCharacteristics?>()
 
     // manual exposure loop (camera thread only)
     private var builder: CaptureRequest.Builder? = null
+    private var canManual = false
     private var manual = false
-    private var autoUntil = 0L
+    private var settled = false
     private var expoTotal = 0.0            // exposure time (ns) × ISO × digital gain
-    private var seedTotal = 0.0
-    private var lastApply = 0L
-    private var lastMeterSeq = -1
+    private val frameExpo = LinkedHashMap<Long, Double>() // sensor timestamp -> exposure time × ISO of that frame
+    private var latestExpo = 0.0
+    private var lastMeterSeq = 0
+    private val waiting = ArrayDeque<MeterSample>()   // meter readings whose frame result hasn't arrived yet
+    private var unresolved = 0
     private var expRange: Range<Long>? = null
     private var isoRange: Range<Int>? = null
 
@@ -108,27 +114,60 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         if (ls.isEmpty() || ls[1] == null) { listener.onCameraError("No camera found"); return@post }
         var i = index
         if (i !in ls.indices || ls[i] == null) i = 1
+        if (i == openingIndex) return@post // already open / opening (e.g. permission result + onResume)
         currentIndex = i
+        if (switchZoom(i, ls[i]!!.routes[0])) return@post
         closeInternal()
+        openingIndex = i
         val myGen = ++gen
         tryRoute(ls[i]!!, i, 0, myGen, 0)
     }
 
+    /**
+     * Lenses reached by zoom ratio on the same camera: just change the ratio in the running session
+     * (the phone switches modules itself), no camera reopen. Much faster than closing and opening.
+     */
+    private fun switchZoom(index: Int, r: Route): Boolean {
+        if (Build.VERSION.SDK_INT < 30) return false
+        val cur = currentRoute ?: return false
+        val s = session ?: return false
+        val b = builder ?: return false
+        if (cur.cameraId != r.cameraId || cur.physicalId != null || r.physicalId != null ||
+            cur.zoomRatio == null || r.zoomRatio == null) return false
+        return try {
+            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, r.zoomRatio)
+            s.setRepeatingRequest(b.build(), if (canManual) expoCallback else null, handler)
+            renderer.digitalZoomBase = r.digital
+            currentRoute = r
+            openingIndex = index
+            settled = false // other module, other aperture: re-check the exposure
+            listener.onLensOpened(index, r)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "zoom switch", e)
+            false
+        }
+    }
+
     fun close() = handler.post {
         gen++
+        openingIndex = -1
         closeInternal()
     }
 
     fun release() = handler.post {
         gen++
+        openingIndex = -1
         closeInternal()
         thread.quitSafely()
     }
 
     // ------------------------------------------------------------------ lens discovery
 
+    /** Cached: every lookup is a call into the camera service, and discovery needs dozens of them. */
     private fun ch(id: String): CameraCharacteristics? =
-        try { manager.getCameraCharacteristics(id) } catch (e: Exception) { null }
+        if (chCache.containsKey(id)) chCache[id]
+        else (try { manager.getCameraCharacteristics(id) } catch (e: Exception) { null }).also { chCache[id] = it }
 
     /** Proportional to 35mm-equivalent focal length (focal length / sensor diagonal of the active area). */
     private fun eq(c: CameraCharacteristics?): Float {
@@ -225,15 +264,17 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         val teleRoutes = ArrayList<Route>()
         val teleFactor = teleC.firstOrNull()?.factor
         val teleLabel = if (teleFactor != null) (teleFactor * 2f).roundToInt() / 2f else 3.5f
+        val want = max(teleLabel, teleFactor ?: 0f)
+        // zoom ratio at or past the tele module's factor: the phone switches to it, and it's the fastest route
+        // (same session as the other lenses), so it goes first when the phone has a real tele module
+        val zoomTele = if (zoomRange != null && zoomRange.upper >= 1.5f) {
+            val r = minOf(want, zoomRange.upper)
+            Route(mainId, zoomRatio = r, digital = if (r < want) want / r else 1f)
+        } else null
+        if (zoomTele != null && zoomTele.digital == 1f && teleFactor != null) teleRoutes.add(zoomTele)
         teleC.filter { !it.physical }.take(1).forEach { teleRoutes.add(Route(it.id)) }
         teleC.filter { it.physical }.take(1).forEach { teleRoutes.add(Route(mainId, physicalId = it.id)) }
-        if (zoomRange != null && zoomRange.upper >= 1.5f) {
-            val want = max(teleLabel, teleFactor ?: 0f)
-            val r = minOf(want, zoomRange.upper)
-            teleRoutes.add(Route(mainId, zoomRatio = r, digital = if (r < want) want / r else 1f))
-        } else {
-            teleRoutes.add(Route(mainId, digital = teleLabel))
-        }
+        teleRoutes.add(zoomTele ?: Route(mainId, digital = teleLabel))
         val tele = Lens(fmt(teleLabel), teleFactor ?: teleLabel, teleRoutes.distinct())
 
         sb.append("\nUltrawide routes:\n").append(uw?.routes?.joinToString("\n") { "  " + it.describe() } ?: "  none")
@@ -270,7 +311,7 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         closeInternal()
         if (myGen != gen) return
         if (i + 1 < lens.routes.size) tryRoute(lens, index, i + 1, myGen, 0)
-        else listener.onCameraError("Couldn't open the ${lens.label}× lens ($why)")
+        else { openingIndex = -1; listener.onCameraError("Couldn't open the ${lens.label}× lens ($why)") }
     }
 
     @SuppressLint("MissingPermission") // only called after the CAMERA permission was granted
@@ -281,13 +322,16 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         val logical = ch(r.cameraId)
         renderer.sensorOrientation = (r.physicalId?.let { ch(it) } ?: logical)
             ?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-        renderer.setStreamSize(size.width, size.height)
-        val surface = renderer.cameraSurface ?: run { listener.onCameraError("Renderer not ready"); return }
         try {
+            // open the camera first; the GL side starts up in parallel and is only needed for the session
             manager.openCamera(r.cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) {
                     if (myGen != gen) { d.close(); return }
                     device = d
+                    renderer.setStreamSize(size.width, size.height) // waits for GL init if still running
+                    val surface = renderer.cameraSurface ?: run {
+                        next(lens, index, i, myGen, "renderer not ready"); return
+                    }
                     try {
                         val cb = object : CameraCaptureSession.StateCallback() {
                             override fun onConfigured(s: CameraCaptureSession) {
@@ -321,7 +365,7 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
 
                 override fun onDisconnected(d: CameraDevice) {
                     d.close()
-                    if (device == d) { device = null; session = null }
+                    if (device == d) { device = null; session = null; currentRoute = null; openingIndex = -1 }
                 }
 
                 override fun onError(d: CameraDevice, error: Int) {
@@ -331,6 +375,7 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
                     if ((error == ERROR_CAMERA_IN_USE || error == ERROR_MAX_CAMERAS_IN_USE) && retry < 4) {
                         handler.postDelayed({ tryRoute(lens, index, i, myGen, retry + 1) }, 350)
                     } else if (error == ERROR_CAMERA_DISABLED) {
+                        openingIndex = -1
                         listener.onCameraError("Camera is disabled by the system")
                     } else {
                         next(lens, index, i, myGen, "device error $error")
@@ -386,21 +431,23 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         if (Build.VERSION.SDK_INT >= 30) r.zoomRatio?.let { b.set(CaptureRequest.CONTROL_ZOOM_RATIO, it) }
         renderer.digitalZoomBase = r.digital
 
-        // Short shutter needs manual exposure. The phone's AE runs for a moment to find the scene
-        // brightness, then this class takes over: same brightness, shutter as short as possible.
+        // Short shutter needs manual exposure. The phone's AE gives the first frames, then this class
+        // takes over from the first meter reading: same brightness, shutter as short as possible.
         val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList().orEmpty()
         val sensorCh = r.physicalId?.let { ch(it) } ?: c
         expRange = sensorCh.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
             ?: c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
         isoRange = sensorCh.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             ?: c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-        val canManual = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps &&
+        canManual = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps &&
             expRange != null && isoRange != null
         manual = false
-        seedTotal = 0.0
-        lastMeterSeq = -1
+        settled = false
+        frameExpo.clear()
+        latestExpo = 0.0
+        waiting.clear()
+        lastMeterSeq = renderer.meter?.seq ?: 0
         renderer.digitalGain = 1f
-        autoUntil = SystemClock.elapsedRealtime() + AUTO_PHASE_MS
         builder = b
         Log.i(TAG, "manual exposure: $canManual  exp=$expRange iso=$isoRange")
         s.setRepeatingRequest(b.build(), if (canManual) expoCallback else null, handler)
@@ -409,37 +456,61 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
     private val expoCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             if (s != session) return
-            val now = SystemClock.elapsedRealtime()
-            if (!manual) {
-                // remember what the phone's AE settled on
-                val t = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
-                val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
-                if (t != null && iso != null && t > 0 && iso > 0) seedTotal = t.toDouble() * iso
-                if (now >= autoUntil) {
-                    expoTotal = if (seedTotal > 0) seedTotal else 10_000_000.0 * 400 // 1/100 s at ISO 400
-                    manual = true
-                    applyExposure(s, now)
-                }
+            val t = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+            val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
+            if (t != null && iso != null && ts != null && t > 0 && iso > 0) {
+                latestExpo = t.toDouble() * iso
+                frameExpo[ts] = latestExpo
+                while (frameExpo.size > 60) frameExpo.remove(frameExpo.keys.first())
+            }
+            val m = renderer.meter
+            if (m != null && m.seq != lastMeterSeq) {
+                lastMeterSeq = m.seq
+                waiting.addLast(m)
+                while (waiting.size > 8) waiting.removeFirst()
+            }
+            if (waiting.isEmpty()) return
+            // Pair each reading with the exposure of the exact frame it measured. Corrections then
+            // start from what the sensor really did, not from what was last asked for, so requests
+            // still in the pipeline can't make it overshoot and pump up and down.
+            val hit = waiting.lastOrNull { frameExpo.containsKey(it.ts) }
+            if (hit != null) {
+                while (waiting.isNotEmpty() && waiting.first().seq <= hit.seq) waiting.removeFirst()
+                unresolved = 0
+                correct(s, hit, frameExpo[hit.ts]!! * hit.gain)
                 return
             }
-            // wait for the last change to reach the sensor (a few frames), then correct from the meter
-            if (now - lastApply < 200) return
-            val seq = renderer.meterSeq
-            if (seq == lastMeterSeq) return
-            lastMeterSeq = seq
-            val m = renderer.meterLuma.toDouble()
-            if (m < 0) return
-            // the meter is gamma encoded; convert the brightness error to linear light
-            val ratio = (TARGET_LUMA / m.coerceIn(0.01, 0.99)).pow(2.2)
-            val step = ln(ratio)
-            if (abs(step) < 0.1) return
-            expoTotal *= exp((step * 0.6).coerceIn(-1.4, 1.4)) // damped, at most 4x per step
-            applyExposure(s, now)
+            // timestamps never line up on this phone: fall back to the newest frame's exposure
+            if (++unresolved >= 15 && latestExpo > 0.0) {
+                val last = waiting.last()
+                waiting.clear()
+                unresolved = 0
+                correct(s, last, latestExpo * last.gain)
+            }
         }
     }
 
+    private fun correct(s: CameraCaptureSession, m: MeterSample, frameTotal: Double) {
+        // brightness error as a log ratio of linear light (the image is gamma encoded, ~2.2)
+        var err = 2.2 * ln(TARGET_LUMA / m.luma.toDouble().coerceIn(0.005, 0.995))
+        // too much blown out: expose for the highlights instead
+        if (m.clipped > CLIP_OK) err = minOf(err, 0.7 * ln(CLIP_OK / m.clipped))
+        if (!manual) {
+            manual = true
+            expoTotal = frameTotal * exp(err.coerceIn(-2.8, 2.8))
+            applyExposure(s)
+            return
+        }
+        if (settled && abs(err) < HOLD) return
+        if (abs(err) < DONE) { settled = true; return }
+        settled = false
+        expoTotal = frameTotal * exp((err * 0.8).coerceIn(-2.1, 2.1))
+        applyExposure(s)
+    }
+
     /** Splits [expoTotal] into the shortest shutter time the sensor allows, then ISO, then shader gain. */
-    private fun applyExposure(s: CameraCaptureSession, now: Long) {
+    private fun applyExposure(s: CameraCaptureSession) {
         val b = builder ?: return
         val er = expRange ?: return
         val ir = isoRange ?: return
@@ -463,7 +534,6 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         try {
             s.setRepeatingRequest(b.build(), expoCallback, handler)
             renderer.digitalGain = gain.toFloat()
-            lastApply = now
         } catch (e: Exception) {
             Log.w(TAG, "exposure request", e)
         }

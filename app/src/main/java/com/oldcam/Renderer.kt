@@ -86,7 +86,7 @@ class Renderer {
     // ---- state written from the UI / camera threads
     private val look: Look = Looks.VHS
     @Volatile var deviceOrientation = 0
-    @Volatile var is24h = true
+    @Volatile var stampOpts = StampOpts(is24h = true, time = true, date = true, coords = null)
     /** Extra brightness gain (linear light) when the sensor is already at its limit; set by the exposure loop. */
     @Volatile var digitalGain = 1f
     @Volatile var digitalZoomBase = 1f   // set per lens route (digital fallback)
@@ -98,12 +98,10 @@ class Renderer {
     @Volatile var frameCount = 0L
         private set
     @Volatile private var quarterInSt = true
-    /** Mean brightness (0..1, display gamma) of the camera image, centre-weighted; -1 until measured. */
-    @Volatile var meterLuma = -1f
+    /** Latest exposure meter reading (null until the first one). */
+    @Volatile var meter: MeterSample? = null
         private set
-    /** Increments with every new meter reading. */
-    @Volatile var meterSeq = 0
-        private set
+    private var meterSeq = 0
     private var photoRequest: ((Bitmap?, Int) -> Unit)? = null
 
     fun start(onReady: () -> Unit) {
@@ -382,13 +380,14 @@ class Renderer {
         val (w, h) = dims(lw, lh, o)
         ensureFbo(w, h)
 
-        if (frameCount % 3 == 0L) meter(w, h, o)
+        if (frameCount % 2 == 0L) meter(w, h, o, st.timestamp)
 
         // stamp for the viewfinder
-        val key = "$w|$h|" + Stamp.key(is24h)
+        val so = stampOpts
+        val key = "$w|$h|" + Stamp.key(so)
         if (key != stampKey) {
             stampKey = key
-            uploadStamp(stampTex, Stamp.render(w, h, is24h))
+            uploadStamp(stampTex, Stamp.render(w, h, so))
         }
 
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
@@ -416,14 +415,15 @@ class Renderer {
         }
     }
 
-    /** Draws the plain camera image into a 32x24 buffer and averages its brightness (centre-weighted). */
-    private fun meter(w: Int, h: Int, o: Int) {
+    /** Draws the plain camera image into a 32x24 buffer: centre-weighted mean brightness + clipped share. */
+    private fun meter(w: Int, h: Int, o: Int, frameTs: Long) {
+        val gain = digitalGain
         buildXf(w, h, o)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, meterFbo)
         GLES20.glViewport(0, 0, METER_W, METER_H)
         GLES20.glUseProgram(meterProg)
         GLES20.glUniformMatrix4fv(uMeterXf, 1, false, xf, 0)
-        GLES20.glUniform1f(uMeterGain, gainUniform())
+        GLES20.glUniform1f(uMeterGain, gainUniform(gain))
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex)
         drawQuad()
@@ -433,21 +433,24 @@ class Renderer {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         var sum = 0f
         var wsum = 0f
+        var clipped = 0
         for (y in 0 until METER_H) for (x in 0 until METER_W) {
             val i = (y * METER_W + x) * 4
-            val l = (0.299f * (meterBuf.get(i).toInt() and 0xFF) + 0.587f * (meterBuf.get(i + 1).toInt() and 0xFF) +
-                0.114f * (meterBuf.get(i + 2).toInt() and 0xFF)) / 255f
+            val r = meterBuf.get(i).toInt() and 0xFF
+            val g = meterBuf.get(i + 1).toInt() and 0xFF
+            val b = meterBuf.get(i + 2).toInt() and 0xFF
+            if (maxOf(r, g, b) >= 250) clipped++
+            val l = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
             val dx = (x + 0.5f) / METER_W - 0.5f
             val dy = (y + 0.5f) / METER_H - 0.5f
             val wt = 1f - 1.6f * (dx * dx + dy * dy) // 1 in the centre, 0.6 in the corners
             sum += l * wt; wsum += wt
         }
-        meterLuma = sum / wsum
-        meterSeq++
+        meter = MeterSample(++meterSeq, frameTs, sum / wsum, clipped.toFloat() / (METER_W * METER_H), gain)
     }
 
     /** digitalGain is linear light; the camera image is gamma encoded, so scale by gain^(1/2.2). */
-    private fun gainUniform(): Float = Math.pow(digitalGain.toDouble(), 1.0 / 2.2).toFloat()
+    private fun gainUniform(g: Float = digitalGain): Float = Math.pow(g.toDouble(), 1.0 / 2.2).toFloat()
 
     private fun ensureFbo(w: Int, h: Int) {
         if (fbo != 0 && w == fboW && h == fboH) return
@@ -552,7 +555,7 @@ class Renderer {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tmpStamp)
         texParams(GLES20.GL_LINEAR)
-        uploadStamp(tmpStamp, Stamp.render(w, h, is24h))
+        uploadStamp(tmpStamp, Stamp.render(w, h, stampOpts))
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, ids[0])
         renderEffect(lk, w, h, o, tmpStamp, now)
         val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
@@ -568,3 +571,6 @@ class Renderer {
         return bmp
     }
 }
+
+/** One meter reading: [ts] is the camera frame's sensor timestamp, [gain] the shader gain it was measured with. */
+class MeterSample(val seq: Int, val ts: Long, val luma: Float, val clipped: Float, val gain: Float)
