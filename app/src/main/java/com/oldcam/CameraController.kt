@@ -41,6 +41,8 @@ data class Route(
     val physicalId: String? = null,
     val zoomRatio: Float? = null,
     val digital: Float = 1f,
+    /** Physical module the phone switches to at this zoom ratio (for its ISO / shutter limits). */
+    val sensorHint: String? = null,
 ) {
     fun describe(): String = buildString {
         append("camera $cameraId")
@@ -104,6 +106,9 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
     private var unresolved = 0
     private var expRange: Range<Long>? = null
     private var isoRange: Range<Int>? = null
+    private var isoCeil = Int.MAX_VALUE   // learned: highest ISO the module really applies
+    private var tCeil = Long.MAX_VALUE    // learned: longest shutter it really applies
+    private var clampedFrames = 0
 
     // ------------------------------------------------------------------ public (any thread)
 
@@ -136,6 +141,7 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
             cur.zoomRatio == null || r.zoomRatio == null) return false
         return try {
             b.set(CaptureRequest.CONTROL_ZOOM_RATIO, r.zoomRatio)
+            ch(r.cameraId)?.let { loadSensorLimits(r, it) }
             s.setRepeatingRequest(b.build(), if (canManual) expoCallback else null, handler)
             renderer.digitalZoomBase = r.digital
             currentRoute = r
@@ -246,7 +252,9 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         // ---- ultrawide
         val uwC = cands.filter { it.factor in 0.2f..0.85f }.sortedBy { it.factor }
         val uwRoutes = ArrayList<Route>()
-        if (zoomRange != null && zoomRange.lower < 0.9f) uwRoutes.add(Route(mainId, zoomRatio = zoomRange.lower))
+        if (zoomRange != null && zoomRange.lower < 0.9f) {
+            uwRoutes.add(Route(mainId, zoomRatio = zoomRange.lower, sensorHint = uwC.firstOrNull { it.physical }?.id))
+        }
         uwC.filter { !it.physical }.forEach { uwRoutes.add(Route(it.id)) }
         uwC.filter { it.physical }.forEach { uwRoutes.add(Route(mainId, physicalId = it.id)) }
         val uwFactor = when {
@@ -257,7 +265,8 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         val uw = if (uwRoutes.isEmpty()) null else Lens(fmt(uwFactor), uwFactor, uwRoutes.distinct())
 
         // ---- main
-        val main = Lens("1", 1f, listOf(Route(mainId, zoomRatio = if (zoomRange != null) 1f else null)))
+        val mainPhys = cands.filter { it.physical && it.factor in 0.85f..1.2f }.minByOrNull { abs(ln(it.factor)) }?.id
+        val main = Lens("1", 1f, listOf(Route(mainId, zoomRatio = if (zoomRange != null) 1f else null, sensorHint = mainPhys)))
 
         // ---- telephoto
         val teleC = cands.filter { it.factor in 1.8f..12f }.sortedByDescending { it.factor }
@@ -269,7 +278,8 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         // (same session as the other lenses), so it goes first when the phone has a real tele module
         val zoomTele = if (zoomRange != null && zoomRange.upper >= 1.5f) {
             val r = minOf(want, zoomRange.upper)
-            Route(mainId, zoomRatio = r, digital = if (r < want) want / r else 1f)
+            Route(mainId, zoomRatio = r, digital = if (r < want) want / r else 1f,
+                sensorHint = if (r >= (teleFactor ?: Float.MAX_VALUE)) teleC.firstOrNull { it.physical }?.id else null)
         } else null
         if (zoomTele != null && zoomTele.digital == 1f && teleFactor != null) teleRoutes.add(zoomTele)
         teleC.filter { !it.physical }.take(1).forEach { teleRoutes.add(Route(it.id)) }
@@ -434,11 +444,7 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         // Short shutter needs manual exposure. The phone's AE gives the first frames, then this class
         // takes over from the first meter reading: same brightness, shutter as short as possible.
         val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList().orEmpty()
-        val sensorCh = r.physicalId?.let { ch(it) } ?: c
-        expRange = sensorCh.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-            ?: c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-        isoRange = sensorCh.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-            ?: c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        loadSensorLimits(r, c)
         canManual = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps &&
             expRange != null && isoRange != null
         manual = false
@@ -453,12 +459,42 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         s.setRepeatingRequest(b.build(), if (canManual) expoCallback else null, handler)
     }
 
+    /**
+     * ISO / shutter limits of the module that actually delivers the picture. With zoom-ratio lenses
+     * that's a physical module inside the logical camera, often with a lower top ISO than the logical
+     * camera reports; using the wrong limits left the ultrawide stuck too dark.
+     */
+    private fun loadSensorLimits(r: Route, c: CameraCharacteristics) {
+        val sensorCh = (r.physicalId ?: r.sensorHint)?.let { ch(it) } ?: c
+        expRange = sensorCh.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            ?: c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        isoRange = sensorCh.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            ?: c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        isoCeil = Int.MAX_VALUE
+        tCeil = Long.MAX_VALUE
+        clampedFrames = 0
+    }
+
     private val expoCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             if (s != session) return
             val t = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
             val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
+            if (manual && t != null && iso != null) {
+                // The phone quietly clamps values its module can't do. Learn the real ceiling, so the
+                // rest of the brightness goes to shutter time / shader gain instead of being lost.
+                val reqIso = request.get(CaptureRequest.SENSOR_SENSITIVITY)
+                val reqT = request.get(CaptureRequest.SENSOR_EXPOSURE_TIME)
+                val isoClamped = reqIso != null && iso < reqIso * 0.9
+                val tClamped = reqT != null && t < reqT * 0.9
+                // several frames in a row, so a single odd frame during a module switch doesn't count
+                clampedFrames = if (isoClamped || tClamped) clampedFrames + 1 else 0
+                if (clampedFrames >= 3) {
+                    if (isoClamped && iso < isoCeil) { isoCeil = iso; settled = false }
+                    if (tClamped && t < tCeil) { tCeil = t; settled = false }
+                }
+            }
             if (t != null && iso != null && ts != null && t > 0 && iso > 0) {
                 latestExpo = t.toDouble() * iso
                 frameExpo[ts] = latestExpo
@@ -515,9 +551,9 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         val er = expRange ?: return
         val ir = isoRange ?: return
         val isoMin = ir.lower.toDouble()
-        val isoMax = ir.upper.toDouble()
+        val isoMax = minOf(ir.upper, isoCeil).coerceAtLeast(ir.lower).toDouble()
         val tMin = max(er.lower, 1L).toDouble()
-        val tCap = minOf(T_CAP_NS, er.upper).toDouble()
+        val tCap = minOf(T_CAP_NS, er.upper, tCeil).coerceAtLeast(max(er.lower, 1L)).toDouble()
         val tFloor = max(T_FLOOR_NS.toDouble(), tMin).coerceAtMost(tCap)
         expoTotal = expoTotal.coerceIn(tMin * isoMin, tCap * isoMax * MAX_DIGITAL_GAIN)
 
