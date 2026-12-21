@@ -82,6 +82,8 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
     private var photoBusy = false
     private var pinch = 1f
 
+    private var normalMode = false // false = VHS look, true = plain photo through the phone's still pipeline
+
     // stamp settings
     private var showTime = true
     private var showDate = true
@@ -96,6 +98,8 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
     private lateinit var surfaceView: SurfaceView
     private lateinit var flash: View
     private lateinit var lensButtons: List<TextView>
+    private lateinit var modeVhs: TextView
+    private lateinit var modeNormal: TextView
     private lateinit var shutter: ShutterView
     private lateinit var settingsButton: SettingsIconView
     private lateinit var settingsPanel: FrameLayout
@@ -115,11 +119,13 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         showTime = prefs.getBoolean("showTime", true)
         showDate = prefs.getBoolean("showDate", true)
         showCoords = prefs.getBoolean("showCoords", false)
+        normalMode = prefs.getBoolean("normal", false)
         locationManager = getSystemService(LocationManager::class.java)
 
         renderer = Renderer()
         updateStamp()
         camera = CameraController(this, renderer, this)
+        camera.setMode(normalMode) // queued before the first open
 
         buildUi()
         sound.load(MediaActionSound.SHUTTER_CLICK)
@@ -326,6 +332,19 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         }
         bottom.addView(lensRow, LinearLayout.LayoutParams(-2, -2))
 
+        val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        fun modeTab(label: String, normal: Boolean) = TextView(this).apply {
+            text = label; typeface = mono; letterSpacing = 0.15f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            gravity = Gravity.CENTER
+            setPadding(dp(16), 0, dp(16), 0)
+            setOnClickListener { setMode(normal) }
+            modeRow.addView(this, LinearLayout.LayoutParams(-2, dp(MODE_DP)))
+        }
+        modeVhs = modeTab("VHS", false)
+        modeNormal = modeTab("NORMAL", true)
+        bottom.addView(modeRow, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(10) })
+
         val shutterRow = FrameLayout(this)
         shutter = ShutterView(this).apply { setOnClickListener { onShutter() } }
         shutterRow.addView(shutter, FrameLayout.LayoutParams(dp(SHUTTER_DP), dp(SHUTTER_DP), Gravity.CENTER))
@@ -335,7 +354,7 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         }
         shutterRow.addView(settingsButton, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER_VERTICAL or Gravity.START)
             .apply { marginStart = dp(36) })
-        bottom.addView(shutterRow, LinearLayout.LayoutParams(-1, dp(SHUTTER_DP)).apply { topMargin = dp(24) })
+        bottom.addView(shutterRow, LinearLayout.LayoutParams(-1, dp(SHUTTER_DP)).apply { topMargin = dp(10) })
         root.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
 
         buildSettingsPanel()
@@ -361,6 +380,7 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
             override fun onScale(d: ScaleGestureDetector): Boolean {
                 pinch = (pinch * d.scaleFactor).coerceIn(1f, 4f)
                 renderer.pinchZoom = pinch
+                camera.setPinch(pinch)
                 return true
             }
         })
@@ -370,7 +390,27 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         setContentView(root)
 
         updateLensButtons()
+        updateModeTabs()
         applyRotation()
+    }
+
+    private fun setMode(normal: Boolean) {
+        if (normal == normalMode) return
+        normalMode = normal
+        prefs.edit().putBoolean("normal", normal).apply()
+        pinch = 1f
+        renderer.pinchZoom = 1f
+        camera.setPinch(1f)
+        camera.setMode(normal)
+        updateModeTabs()
+    }
+
+    private fun updateModeTabs() {
+        for ((tv, on) in listOf(modeVhs to !normalMode, modeNormal to normalMode)) {
+            tv.setTextColor(if (on) Color.WHITE else Color.argb(110, 255, 255, 255))
+            tv.paintFlags = if (on) tv.paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
+                else tv.paintFlags and android.graphics.Paint.UNDERLINE_TEXT_FLAG.inv()
+        }
     }
 
     /** Small overlay: which lines the burned-in stamp shows. Tap outside to close. */
@@ -387,7 +427,7 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
             isClickable = true // keep taps on the card from closing it
         }
         card.addView(TextView(this).apply {
-            text = "ON THE PICTURE"
+            text = "ON THE VHS PICTURE"
             typeface = mono; letterSpacing = 0.12f
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.argb(150, 255, 255, 255))
@@ -484,7 +524,7 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         if (lenses.getOrNull(1) != null && lenses.getOrNull(i) == null) return
         if (i == lensIdx && activeRoute != null) {
             // tapping the active lens resets pinch zoom
-            pinch = 1f; renderer.pinchZoom = 1f; return
+            pinch = 1f; renderer.pinchZoom = 1f; camera.setPinch(1f); return
         }
         lensIdx = i
         prefs.edit().putInt("lens", i).apply()
@@ -548,6 +588,17 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         val loc = freshLocation()
         val takenAt = System.currentTimeMillis()
         main.postAtTime({ photoBusy = false }, token, SystemClock.uptimeMillis() + 5000)
+        if (normalMode) {
+            camera.takePicture(loc, currentO) { bytes ->
+                // ready for the next shot as soon as the JPEG is here; saving runs in the background
+                main.post { main.removeCallbacksAndMessages(token); photoBusy = false; if (bytes == null) toast("Photo failed") }
+                if (bytes != null) io.execute {
+                    val ok = try { saveJpeg(bytes, loc, takenAt) } catch (e: Exception) { false }
+                    if (!ok) main.post { toast("Couldn't save photo") }
+                }
+            }
+            return
+        }
         renderer.requestPhoto { bmp, quality ->
             if (bmp == null) {
                 main.post { main.removeCallbacksAndMessages(token); photoBusy = false; toast("Photo failed") }
@@ -586,6 +637,30 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
             up.recycle()
         }
         try { writeExif(tmp, loc, takenAt) } catch (e: Exception) { /* photo is still fine without metadata */ }
+        return try {
+            if (Build.VERSION.SDK_INT < 29) saveLegacy(tmp, name, takenAt) else saveMediaStore(tmp, name, takenAt)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    /**
+     * NORMAL mode: the phone's JPEG is saved as it is. Its metadata (orientation, time, GPS) comes
+     * from the camera; GPS is only added here if this phone's camera left it out.
+     */
+    private fun saveJpeg(bytes: ByteArray, loc: Location?, takenAt: Long): Boolean {
+        if (Build.VERSION.SDK_INT < 29 && !hasPerm(Manifest.permission.WRITE_EXTERNAL_STORAGE)) {
+            main.post { requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 2) }
+            return false
+        }
+        val name = "OLDCAM_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(takenAt)) + ".jpg"
+        val tmp = File(cacheDir, "pending.jpg")
+        FileOutputStream(tmp).use { it.write(bytes) }
+        if (loc != null) {
+            try {
+                if (!ExifInterface(tmp.absolutePath).getLatLong(FloatArray(2))) writeExif(tmp, loc, takenAt)
+            } catch (e: Exception) { /* photo is still fine without metadata */ }
+        }
         return try {
             if (Build.VERSION.SDK_INT < 29) saveLegacy(tmp, name, takenAt) else saveMediaStore(tmp, name, takenAt)
         } finally {
@@ -670,6 +745,7 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
 
     companion object {
         private const val SHUTTER_DP = 112
-        private const val CONTROLS_DP = 12 + 50 + 24 + SHUTTER_DP + 28 + 8
+        private const val MODE_DP = 36
+        private const val CONTROLS_DP = 12 + 50 + 10 + MODE_DP + 10 + SHUTTER_DP + 28 + 8
     }
 }

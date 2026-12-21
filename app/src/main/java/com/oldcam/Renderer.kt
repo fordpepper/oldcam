@@ -89,6 +89,8 @@ class Renderer {
     @Volatile var stampOpts = StampOpts(is24h = true, time = true, date = true, coords = null)
     /** Extra brightness gain (linear light) when the sensor is already at its limit; set by the exposure loop. */
     @Volatile var digitalGain = 1f
+    /** NORMAL mode: show the camera image as it is (no effect, no stamp, zoom done by the camera). */
+    @Volatile var plain = false
     @Volatile var digitalZoomBase = 1f   // set per lens route (digital fallback)
     @Volatile var pinchZoom = 1f         // user pinch
     @Volatile var previewRect = Rect()
@@ -341,7 +343,7 @@ class Renderer {
         var cs = 1f; var ct = 1f
         if (aOut < aQ) cs = aOut / aQ else ct = aQ / aOut
 
-        val z = (digitalZoomBase * pinchZoom).coerceIn(1f, 12f)
+        val z = if (plain) 1f else (digitalZoomBase * pinchZoom).coerceIn(1f, 12f)
         val zm = FloatArray(16); affine(zm, 1f / z, 0f, 0.5f - 0.5f / z, 0f, 1f / z, 0.5f - 0.5f / z)
         val rm = FloatArray(16); rotInv(rm, k)
         val cm = FloatArray(16); affine(cm, cs, 0f, 0.5f - 0.5f * cs, 0f, ct, 0.5f - 0.5f * ct)
@@ -355,8 +357,8 @@ class Renderer {
         if (outputLandscape(o)) lw to lh else lh to lw
 
     private fun previewDims(lk: Look): Pair<Int, Int> {
-        val w = 960
-        val h = (960f * lk.photoH / lk.photoW).toInt() and 1.inv()
+        val w = if (plain) 1440 else 960 // NORMAL preview sharp enough to judge focus
+        val h = (w.toFloat() * lk.photoH / lk.photoW).toInt() and 1.inv()
         return w to h
     }
 
@@ -380,19 +382,11 @@ class Renderer {
         val (w, h) = dims(lw, lh, o)
         ensureFbo(w, h)
 
-        if (frameCount % 2 == 0L) meter(w, h, o, st.timestamp)
-
-        // stamp for the viewfinder
-        val so = stampOpts
-        val key = "$w|$h|" + Stamp.key(so)
-        if (key != stampKey) {
-            stampKey = key
-            uploadStamp(stampTex, Stamp.render(w, h, so))
+        if (plain) {
+            drawPlain(w, h, o)
+        } else {
+            renderVhs(lk, w, h, o, st.timestamp, now)
         }
-
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
-        renderEffect(lk, w, h, o, stampTex, now)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
 
         if (winSurface != EGL14.EGL_NO_SURFACE) {
             GLES20.glViewport(0, 0, winW, winH)
@@ -410,9 +404,42 @@ class Renderer {
 
         if (pr != null) {
             photoRequest = null
+            if (plain) { pr(null, 0); return }
             val bmp = try { renderPhoto(lk, o, now) } catch (e: Throwable) { Log.e(TAG, "photo", e); null }
             pr(bmp, lk.jpegQuality)
         }
+    }
+
+    /** VHS viewfinder frame: meter, stamp, effect into the FBO. */
+    private fun renderVhs(lk: Look, w: Int, h: Int, o: Int, frameTs: Long, now: Long) {
+        if (frameCount % 2 == 0L) meter(w, h, o, frameTs)
+
+        // stamp for the viewfinder
+        val so = stampOpts
+        val key = "$w|$h|" + Stamp.key(so)
+        if (key != stampKey) {
+            stampKey = key
+            uploadStamp(stampTex, Stamp.render(w, h, so))
+        }
+
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+        renderEffect(lk, w, h, o, stampTex, now)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+    }
+
+    /** NORMAL viewfinder frame: the camera image as it is (the meter shader with gain 1 is a plain copy). */
+    private fun drawPlain(w: Int, h: Int, o: Int) {
+        buildXf(w, h, o)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+        GLES20.glViewport(0, 0, w, h)
+        GLES20.glUseProgram(meterProg)
+        GLES20.glUniformMatrix4fv(uMeterXf, 1, false, xf, 0)
+        GLES20.glUniform1f(uMeterGain, 1f)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0) // never leave the render target bound while drawing into it
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex)
+        drawQuad()
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
     }
 
     /** Draws the plain camera image into a 32x24 buffer: centre-weighted mean brightness + clipped share. */

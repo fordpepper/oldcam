@@ -24,7 +24,13 @@ Android 6.0 (2015) or newer, any phone with a camera.
   tap the active lens to reset the zoom
 - Shutter button or either volume key takes a photo
 - Photos go to `DCIM/OldCam`. There is deliberately no in-app gallery: look at them in the Photos app
-- **Settings** (slider button left of the shutter): choose which lines are burned into the picture:
+- **VHS / NORMAL** (under the lenses):
+  - VHS: the camcorder look below, with its short-shutter exposure
+  - NORMAL: a plain full-resolution photo straight from the phone's own still pipeline: the phone's
+    auto exposure / focus / white balance, no effect, no stamp. One still request on the running
+    camera, no focus or exposure sequence first, zero-shutter-lag where the phone supports it.
+    Works with every lens (pinch zoom is done by the camera so the photo matches the screen)
+- **Settings** (slider button left of the shutter): choose which lines are burned into the VHS picture:
   time, date, coordinates (coordinates are off by default)
 - Where the photo was taken is always written into the JPEG's metadata (GPS EXIF) when location
   access is allowed; the app uses the phone's GPS / network location, no Google services needed

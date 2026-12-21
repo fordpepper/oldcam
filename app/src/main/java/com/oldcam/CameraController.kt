@@ -2,6 +2,8 @@ package com.oldcam
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.ImageFormat
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
@@ -14,6 +16,8 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.location.Location
+import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -110,19 +114,28 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
     private var tCeil = Long.MAX_VALUE    // learned: longest shutter it really applies
     private var clampedFrames = 0
 
+    // NORMAL mode: plain photos through the phone's own still pipeline (camera thread only)
+    private var normal = false
+    private var pinch = 1f
+    private var jpegReader: ImageReader? = null
+    private val photoCallbacks = ArrayDeque<(ByteArray?) -> Unit>()
+
     // ------------------------------------------------------------------ public (any thread)
 
-    fun open(index: Int) = handler.post {
+    fun open(index: Int) = handler.post { openInternal(index) }
+
+    private fun openInternal(index: Int) {
         val ls = lenses ?: (try { discover() } catch (e: Exception) {
             Log.e(TAG, "discover", e); emptyList()
         }).also { if (it.isNotEmpty()) lenses = it; listener.onLenses(it.ifEmpty { listOf(null, null, null) }) }
-        if (ls.isEmpty() || ls[1] == null) { listener.onCameraError("No camera found"); return@post }
+        if (ls.isEmpty() || ls[1] == null) { listener.onCameraError("No camera found"); return }
         var i = index
         if (i !in ls.indices || ls[i] == null) i = 1
-        if (i == openingIndex) return@post // already open / opening (e.g. permission result + onResume)
+        if (i == openingIndex) return // already open / opening (e.g. permission result + onResume)
         currentIndex = i
-        if (switchZoom(i, ls[i]!!.routes[0])) return@post
+        if (switchZoom(i, ls[i]!!.routes[0])) return
         closeInternal()
+        pinch = 1f
         openingIndex = i
         val myGen = ++gen
         tryRoute(ls[i]!!, i, 0, myGen, 0)
@@ -140,7 +153,8 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         if (cur.cameraId != r.cameraId || cur.physicalId != null || r.physicalId != null ||
             cur.zoomRatio == null || r.zoomRatio == null) return false
         return try {
-            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, r.zoomRatio)
+            pinch = 1f
+            applyZoom(b, r)
             ch(r.cameraId)?.let { loadSensorLimits(r, it) }
             s.setRepeatingRequest(b.build(), if (canManual) expoCallback else null, handler)
             renderer.digitalZoomBase = r.digital
@@ -152,6 +166,119 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         } catch (e: Exception) {
             Log.w(TAG, "zoom switch", e)
             false
+        }
+    }
+
+    /**
+     * VHS (false): the effect shader + short-shutter exposure. NORMAL (true): plain preview and
+     * full-resolution JPEGs from the phone's own still pipeline with its own auto exposure.
+     * The two need different session outputs, so a running camera is reopened.
+     */
+    fun setMode(normalMode: Boolean) = handler.post {
+        if (normalMode == normal) return@post
+        normal = normalMode
+        renderer.plain = normalMode
+        val i = openingIndex
+        if (i < 0) return@post
+        gen++
+        openingIndex = -1
+        closeInternal()
+        openInternal(i)
+    }
+
+    /** Pinch zoom. In NORMAL mode the camera itself crops (so the saved photo matches); VHS crops in the shader. */
+    fun setPinch(p: Float) = handler.post {
+        pinch = p
+        val b = builder ?: return@post
+        val s = session ?: return@post
+        val r = currentRoute ?: return@post
+        if (!normal) return@post
+        try {
+            applyZoom(b, r)
+            s.setRepeatingRequest(b.build(), null, handler)
+        } catch (e: Exception) {
+            Log.w(TAG, "pinch", e)
+        }
+    }
+
+    /**
+     * NORMAL mode shot: a single still request on the running session, no focus/exposure sequence
+     * (continuous AF and AE are already settled), zero-shutter-lag allowed. [cb] gets the finished
+     * JPEG (orientation + GPS already in its metadata) or null, on the camera thread.
+     */
+    fun takePicture(loc: Location?, deviceO: Int, cb: (ByteArray?) -> Unit) = handler.post {
+        val d = device
+        val s = session
+        val reader = jpegReader
+        val r = currentRoute
+        val b0 = builder
+        if (!normal || d == null || s == null || reader == null || r == null || b0 == null) { cb(null); return@post }
+        try {
+            val b = d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            b.addTarget(reader.surface)
+            b.addTarget(renderer.cameraSurface!!)
+            b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            b0.get(CaptureRequest.CONTROL_AF_MODE)?.let { b.set(CaptureRequest.CONTROL_AF_MODE, it) }
+            b0.get(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE)?.let { b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, it) }
+            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+            applyZoom(b, r)
+            b.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation(r, deviceO))
+            b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+            loc?.let { b.set(CaptureRequest.JPEG_GPS_LOCATION, it) }
+            if (Build.VERSION.SDK_INT >= 26) b.set(CaptureRequest.CONTROL_ENABLE_ZSL, true)
+            photoCallbacks.addLast(cb)
+            s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: android.hardware.camera2.CaptureFailure) {
+                    photoCallbacks.removeFirstOrNull()?.invoke(null)
+                }
+            }, handler)
+        } catch (e: Exception) {
+            Log.w(TAG, "still capture", e)
+            photoCallbacks.remove(cb)
+            cb(null)
+        }
+    }
+
+    private fun onJpeg(reader: ImageReader) {
+        val img = try { reader.acquireNextImage() } catch (e: Exception) { null } ?: return
+        val bytes = try {
+            val buf = img.planes[0].buffer
+            ByteArray(buf.remaining()).also { buf.get(it) }
+        } finally {
+            img.close()
+        }
+        photoCallbacks.removeFirstOrNull()?.invoke(bytes)
+    }
+
+    /** Clockwise rotation that makes the JPEG upright for device rotation [o] (standard Camera2 formula). */
+    private fun jpegOrientation(r: Route, o: Int): Int {
+        val c = (r.physicalId?.let { ch(it) }) ?: ch(r.cameraId)
+        val so = c?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val front = c?.get(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_FRONT
+        return ((so + if (front) -o else o) % 360 + 360) % 360
+    }
+
+    /** Lens zoom ratio, plus (NORMAL mode) pinch and digital crop done by the camera itself. */
+    private fun applyZoom(b: CaptureRequest.Builder, r: Route) {
+        val c = ch(r.cameraId)
+        if (Build.VERSION.SDK_INT >= 30 && r.zoomRatio != null) {
+            var z: Float = r.zoomRatio
+            if (normal) {
+                z *= r.digital * pinch
+                val range = c?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                if (range != null) z = z.coerceIn(range.lower, range.upper)
+            }
+            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, z)
+        } else if (normal && r.physicalId == null) {
+            val aa = c?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+            val maxZ = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+            val f = (r.digital * pinch).coerceIn(1f, maxOf(1f, maxZ))
+            val w = (aa.width() / f).toInt()
+            val h = (aa.height() / f).toInt()
+            val x = (aa.width() - w) / 2
+            val y = (aa.height() - h) / 2
+            b.set(CaptureRequest.SCALER_CROP_REGION, Rect(x, y, x + w, y + h))
         }
     }
 
@@ -300,10 +427,23 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
             ?: ch(r.cameraId)?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val sizes = c?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
         if (sizes.isEmpty()) return Size(1440, 1080)
-        val fourThree = sizes.filter { abs(it.width.toFloat() / it.height - 4f / 3f) < 0.02f && it.width <= 2048 && it.height <= 1536 }
+        // NORMAL runs a full-size JPEG stream next to it: keep the preview at 1080p-class so every
+        // phone supports the pair
+        val maxW = if (normal) 1440 else 2048
+        val maxH = if (normal) 1080 else 1536
+        val fourThree = sizes.filter { abs(it.width.toFloat() / it.height - 4f / 3f) < 0.02f && it.width <= maxW && it.height <= maxH }
         fourThree.maxByOrNull { it.width * it.height }?.let { return it }
         sizes.filter { it.width <= 1920 && it.height <= 1440 }.maxByOrNull { it.width * it.height }?.let { return it }
         return sizes.minByOrNull { it.width * it.height }!!
+    }
+
+    /** Biggest 4:3 JPEG (same framing as the preview), else the biggest one. */
+    private fun jpegSize(r: Route): Size? {
+        val c = (r.physicalId?.let { ch(it) }?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP))
+            ?: ch(r.cameraId)?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val sizes = c?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
+        return sizes.filter { abs(it.width.toFloat() / it.height - 4f / 3f) < 0.02f }.maxByOrNull { it.width.toLong() * it.height }
+            ?: sizes.maxByOrNull { it.width.toLong() * it.height }
     }
 
     private fun closeInternal() {
@@ -314,6 +454,9 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         currentRoute = null
         builder = null
         renderer.digitalGain = 1f
+        try { jpegReader?.close() } catch (_: Exception) {}
+        jpegReader = null
+        while (photoCallbacks.isNotEmpty()) photoCallbacks.removeFirst().invoke(null)
     }
 
     private fun next(lens: Lens, index: Int, i: Int, myGen: Int, why: String) {
@@ -342,6 +485,11 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
                     val surface = renderer.cameraSurface ?: run {
                         next(lens, index, i, myGen, "renderer not ready"); return
                     }
+                    val reader = if (normal) jpegSize(r)?.let { js ->
+                        ImageReader.newInstance(js.width, js.height, ImageFormat.JPEG, 3)
+                            .also { it.setOnImageAvailableListener({ rd -> onJpeg(rd) }, handler) }
+                    } else null
+                    jpegReader = reader
                     try {
                         val cb = object : CameraCaptureSession.StateCallback() {
                             override fun onConfigured(s: CameraCaptureSession) {
@@ -360,13 +508,13 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
                                 next(lens, index, i, myGen, "session config failed")
                             }
                         }
+                        val surfaces = listOfNotNull(surface, reader?.surface)
                         if (Build.VERSION.SDK_INT >= 28) {
-                            val oc = OutputConfiguration(surface)
-                            r.physicalId?.let { oc.setPhysicalCameraId(it) }
-                            d.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, listOf(oc), executor, cb))
+                            val ocs = surfaces.map { sf -> OutputConfiguration(sf).also { oc -> r.physicalId?.let { oc.setPhysicalCameraId(it) } } }
+                            d.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, ocs, executor, cb))
                         } else {
                             @Suppress("DEPRECATION")
-                            d.createCaptureSession(listOf(surface), cb, handler)
+                            d.createCaptureSession(surfaces, cb, handler)
                         }
                     } catch (e: Exception) {
                         next(lens, index, i, myGen, "session: ${e.message}")
@@ -413,7 +561,7 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
     private fun startRepeating(d: CameraDevice, r: Route) {
         val s = session ?: return
         val c = ch(r.cameraId) ?: return
-        val b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+        val b = d.createCaptureRequest(if (normal) CameraDevice.TEMPLATE_PREVIEW else CameraDevice.TEMPLATE_RECORD)
         b.addTarget(renderer.cameraSurface!!)
         b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
 
@@ -421,6 +569,21 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         when {
             CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE in af -> b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
             CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO in af -> b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        }
+
+        if (normal) {
+            // NORMAL: the phone's own auto exposure, white balance and processing, untouched
+            val ois = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.toList().orEmpty()
+            if (CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON in ois) b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+            applyZoom(b, r)
+            renderer.digitalZoomBase = r.digital
+            canManual = false
+            manual = false
+            renderer.digitalGain = 1f
+            builder = b
+            s.setRepeatingRequest(b.build(), null, handler)
+            return
         }
 
         // Prefer a steady 30 fps (highest minimum with max 30).
@@ -438,7 +601,7 @@ class CameraController(ctx: Context, private val renderer: Renderer, private val
         val ois = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.toList().orEmpty()
         if (CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON in ois) b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
 
-        if (Build.VERSION.SDK_INT >= 30) r.zoomRatio?.let { b.set(CaptureRequest.CONTROL_ZOOM_RATIO, it) }
+        applyZoom(b, r)
         renderer.digitalZoomBase = r.digital
 
         // Short shutter needs manual exposure. The phone's AE gives the first frames, then this class
